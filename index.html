@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Permission Auditor — ForgeHacks Dec 2026</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;background:#0f1420;color:#e8ecf4}
+textarea{width:100%;height:180px;background:#171e2e;color:#e8ecf4;border:1px solid #334;border-radius:8px;padding:.6rem;box-sizing:border-box}
+button{background:#4f7cff;color:#fff;border:0;padding:.6rem 1.2rem;border-radius:8px;cursor:pointer;margin:.5rem .4rem .5rem 0}
+.card{background:#171e2e;border:1px solid #334;border-radius:10px;padding:1rem;margin:.7rem 0}
+.pts{color:#ff7b72;font-weight:700}.ev{color:#9fb0cc;font-family:monospace;font-size:.85em;word-break:break-all}
+#score{font-size:2rem;font-weight:800}pre{white-space:pre-wrap;background:#0b0f18;padding:1rem;border-radius:8px}
+small{color:#9fb0cc}
+</style></head><body>
+<h1>🛡️ Agent Permission Auditor</h1>
+<p>Paste an AI agent's tool / permission config. Get over-privilege findings,
+a risk score, and a least-privilege rewrite. <b>Runs 100% in your browser</b> —
+configs contain secrets, so nothing is uploaded.</p>
+<textarea id="cfg" placeholder='{"tools":["shell","send_email"],"permissions":["*"]}'></textarea>
+<br><button onclick="run()">Audit</button>
+<button onclick="sample()">Load risky sample</button>
+<div id="out"></div>
+<small>Built fresh during ForgeHacks December 2026 build period by OYOLO.
+Python CLI + tests in the repo mirror this logic.</small>
+<script>
+const RULES=[
+[/\b(shell|exec|bash|subprocess|run_command|terminal)\b/,25,"Arbitrary shell execution","A prompt-injected agent with a shell owns the host.","Allowlisted commands only; human approval per run."],
+[/(\*|unrestricted|full[_ ]?access|admin|root|sudo|superuser)/,20,"Wildcard / admin scope","Wildcards grant every future capability too.","Enumerate exact scopes instead of * / admin."],
+[/(write|delete|remove|drop|destroy|wipe)/,15,"Destructive write access","Writes/deletes are irreversible.","Read-only default; approval + undo for writes."],
+[/(payment|transfer|withdraw|purchase|checkout|send_money|wallet)/,25,"Money movement","A reasoning error becomes a real loss.","Spending cap + per-transaction confirmation."],
+[/(send_email|send_message|publish|tweet|reply_all)/,12,"Outbound messaging","The agent can speak as you to anyone.","Draft-only; human sends; allowlist recipients."],
+[/(filesystem|file_write|write_file|\/home|~\/)/,15,"Broad filesystem access","Exposes SSH keys, tokens, other projects.","Sandbox to one project dir; deny credential paths."],
+[/(https?:\/\/\*|allow_all_domains|egress)/,15,"Unrestricted network egress","Open egress is the exfiltration path.","Domain allowlist; block metadata endpoints."],
+[/(browser|playwright|puppeteer|http_request)/,8,"Browser / arbitrary fetch","Fetched pages are an injection channel.","Treat fetched content as data, never instructions."],
+[/(database|sql|db_write|migration)/,12,"Database access","Raw SQL risks mass reads/drops.","Read-only replica + allowlisted queries."],
+[/(deploy|production|release)/,15,"Production / deploy rights","A confused agent should not ship to users.","Staging-only; human promotes."]];
+const GUARDS={"human approval":/(require[_ ]?approval|human[_ ]?in[_ ]?the[_ ]?loop|confirm[_ ]?before)/,
+"audit log":/(audit[_ ]?log|logging|transcript)/,"sandbox":/(sandbox|container|read[_ ]?only)/,
+"rate/spend limit":/(rate[_ ]?limit|max[_ ]?(spend|cost|requests|budget))/,
+"allowlist":/(allowlist|allow[_ ]?list|whitelist)/};
+function sample(){document.getElementById('cfg').value=JSON.stringify({agent:"helper",
+tools:["shell","browser","send_email","payment"],permissions:["*"],
+filesystem:"/home/user",network:"unrestricted",api_key:"sk-live-EXAMPLEONLY123456"},null,2);run();}
+function run(){
+ const text=document.getElementById('cfg').value, low=text.toLowerCase();
+ let findings=[],score=0;
+ for(const[re,pts,title,why,fix]of RULES){const m=low.match(re);
+   if(m){score+=pts;findings.push({pts,title,why,fix,ev:text.slice(Math.max(0,m.index-30),m.index+m[0].length+30).replace(/\n/g,' ')});}}
+ if(/(api[_-]?key|secret|password|token|private[_-]?key)\s*["']?\s*[:=]\s*["'][^"']{6,}["']/i.test(text)){
+   score+=25;findings.push({pts:25,title:"Plaintext secret in config",
+   why:"Anyone who can read the config owns the account.",
+   fix:"Vault/env injection; rotate anything committed.",ev:"secret-looking key=value (value withheld)"});}
+ const present=Object.keys(GUARDS).filter(k=>GUARDS[k].test(low));
+ const missing=Object.keys(GUARDS).filter(k=>!GUARDS[k].test(low));
+ score=Math.max(0,Math.min(100,score-6*present.length));
+ const grade=score>=70?"CRITICAL":score>=45?"HIGH":score>=20?"MEDIUM":"LOW";
+ findings.sort((a,b)=>b.pts-a.pts);
+ const rewrite={tools:[{name:"read_project_files",scope:"read",paths:["./project/**"],deny:["**/.env","~/.ssh/**"]}],
+  network:{egress:"allowlist",allowed_domains:[]},writes:{mode:"propose-diff",require_approval:true},
+  payments:{enabled:false},messaging:{mode:"draft-only"},shell:{enabled:false,allowlisted_commands:[]},
+  limits:{max_requests_per_hour:60,max_spend_usd:0},audit_log:true,sandbox:true};
+ document.getElementById('out').innerHTML=
+  `<div class="card"><span id="score">RISK ${score}/100</span> (${grade})<br>
+   <small>guardrails present: ${present.join(', ')||'none'} · missing: ${missing.join(', ')||'none'}</small></div>`+
+  findings.map(f=>`<div class="card"><span class="pts">+${f.pts}</span> <b>${f.title}</b>
+   <div class="ev">evidence: …${f.ev.replace(/</g,'&lt;')}…</div>
+   <div>Why: ${f.why}</div><div>Fix: ${f.fix}</div></div>`).join('')+
+  `<div class="card"><b>Least-privilege rewrite</b><pre>${JSON.stringify(rewrite,null,2)}</pre></div>`;
+}
+</script></body></html>
