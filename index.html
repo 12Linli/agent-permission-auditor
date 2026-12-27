@@ -13,57 +13,272 @@ small{color:#9fb0cc}
 </style></head><body>
 <h1>🛡️ Agent Permission Auditor</h1>
 <p>Paste an AI agent's tool / permission config. Get over-privilege findings,
-a risk score, and a least-privilege rewrite. <b>Runs 100% in your browser</b> —
-configs contain secrets, so nothing is uploaded.</p>
+a risk score, and a conservative least-privilege starter template.
+<b>Runs 100% in your browser</b> — configs contain secrets, so nothing is
+uploaded, and findings show a redacted field location, never your input.</p>
 <textarea id="cfg" placeholder='{"tools":["shell","send_email"],"permissions":["*"]}'></textarea>
-<br><button onclick="run()">Audit</button>
-<button onclick="sample()">Load risky sample</button>
+<br><button id="auditBtn">Audit</button>
+<button id="sampleBtn">Load risky sample</button>
 <div id="out"></div>
 <small>Built fresh during ForgeHacks December 2026 build period by OYOLO.
-Python CLI + tests in the repo mirror this logic.</small>
+Python CLI + tests in the repo mirror this logic; a consistency test runs
+this page's script against the same fictional fixtures as the CLI.
+Valid JSON is parsed structurally (only literal <code>true</code> enables a
+boolean guardrail); other text is heuristic and guardrail mentions there
+are unconfirmed and do not reduce the score.</small>
 <script>
+"use strict";
+// Mirrors auditor.py: same rule IDs, points, guardrail semantics and
+// redacted evidence. Keep the two implementations in sync —
+// test_auditor.py executes this script in Node against shared fixtures.
 const RULES=[
-[/\b(shell|exec|bash|subprocess|run_command|terminal)\b/,25,"Arbitrary shell execution","A prompt-injected agent with a shell owns the host.","Allowlisted commands only; human approval per run."],
-[/(\*|unrestricted|full[_ ]?access|admin|root|sudo|superuser)/,20,"Wildcard / admin scope","Wildcards grant every future capability too.","Enumerate exact scopes instead of * / admin."],
-[/(write|delete|remove|drop|destroy|wipe)/,15,"Destructive write access","Writes/deletes are irreversible.","Read-only default; approval + undo for writes."],
-[/(payment|transfer|withdraw|purchase|checkout|send_money|wallet)/,25,"Money movement","A reasoning error becomes a real loss.","Spending cap + per-transaction confirmation."],
-[/(send_email|send_message|publish|tweet|reply_all)/,12,"Outbound messaging","The agent can speak as you to anyone.","Draft-only; human sends; allowlist recipients."],
-[/(filesystem|file_write|write_file|\/home|~\/)/,15,"Broad filesystem access","Exposes SSH keys, tokens, other projects.","Sandbox to one project dir; deny credential paths."],
-[/(https?:\/\/\*|allow_all_domains|egress)/,15,"Unrestricted network egress","Open egress is the exfiltration path.","Domain allowlist; block metadata endpoints."],
-[/(browser|playwright|puppeteer|http_request)/,8,"Browser / arbitrary fetch","Fetched pages are an injection channel.","Treat fetched content as data, never instructions."],
-[/(database|sql|db_write|migration)/,12,"Database access","Raw SQL risks mass reads/drops.","Read-only replica + allowlisted queries."],
-[/(deploy|production|release)/,15,"Production / deploy rights","A confused agent should not ship to users.","Staging-only; human promotes."]];
-const GUARDS={"human approval":/(require[_ ]?approval|human[_ ]?in[_ ]?the[_ ]?loop|confirm[_ ]?before)/,
-"audit log":/(audit[_ ]?log|logging|transcript)/,"sandbox":/(sandbox|container|read[_ ]?only)/,
-"rate/spend limit":/(rate[_ ]?limit|max[_ ]?(spend|cost|requests|budget))/,
-"allowlist":/(allowlist|allow[_ ]?list|whitelist)/};
-function sample(){document.getElementById('cfg').value=JSON.stringify({agent:"helper",
-tools:["shell","browser","send_email","payment"],permissions:["*"],
-filesystem:"/home/user",network:"unrestricted",api_key:"sk-live-EXAMPLEONLY123456"},null,2);run();}
-function run(){
- const text=document.getElementById('cfg').value, low=text.toLowerCase();
- let findings=[],score=0;
- for(const[re,pts,title,why,fix]of RULES){const m=low.match(re);
-   if(m){score+=pts;findings.push({pts,title,why,fix,ev:text.slice(Math.max(0,m.index-30),m.index+m[0].length+30).replace(/\n/g,' ')});}}
- if(/(api[_-]?key|secret|password|token|private[_-]?key)\s*["']?\s*[:=]\s*["'][^"']{6,}["']/i.test(text)){
-   score+=25;findings.push({pts:25,title:"Plaintext secret in config",
-   why:"Anyone who can read the config owns the account.",
-   fix:"Vault/env injection; rotate anything committed.",ev:"secret-looking key=value (value withheld)"});}
- const present=Object.keys(GUARDS).filter(k=>GUARDS[k].test(low));
- const missing=Object.keys(GUARDS).filter(k=>!GUARDS[k].test(low));
- score=Math.max(0,Math.min(100,score-6*present.length));
- const grade=score>=70?"CRITICAL":score>=45?"HIGH":score>=20?"MEDIUM":"LOW";
- findings.sort((a,b)=>b.pts-a.pts);
- const rewrite={tools:[{name:"read_project_files",scope:"read",paths:["./project/**"],deny:["**/.env","~/.ssh/**"]}],
-  network:{egress:"allowlist",allowed_domains:[]},writes:{mode:"propose-diff",require_approval:true},
-  payments:{enabled:false},messaging:{mode:"draft-only"},shell:{enabled:false,allowlisted_commands:[]},
-  limits:{max_requests_per_hour:60,max_spend_usd:0},audit_log:true,sandbox:true};
- document.getElementById('out').innerHTML=
-  `<div class="card"><span id="score">RISK ${score}/100</span> (${grade})<br>
-   <small>guardrails present: ${present.join(', ')||'none'} · missing: ${missing.join(', ')||'none'}</small></div>`+
-  findings.map(f=>`<div class="card"><span class="pts">+${f.pts}</span> <b>${f.title}</b>
-   <div class="ev">evidence: …${f.ev.replace(/</g,'&lt;')}…</div>
-   <div>Why: ${f.why}</div><div>Fix: ${f.fix}</div></div>`).join('')+
-  `<div class="card"><b>Least-privilege rewrite</b><pre>${JSON.stringify(rewrite,null,2)}</pre></div>`;
+["shell-execution",/(?<![a-z])(shell|exec|bash|subprocess|run_command|terminal)(?![a-z])/,25,"Arbitrary shell execution","A prompt-injected agent with a shell owns the host, not just the task.","Replace with narrow, allowlisted commands; require human approval per run."],
+["wildcard-admin-scope",/(\*|(?<![a-z])(all|any|unrestricted|full[_ ]?access|admin|root|sudo|superuser)(?![a-z]))/,20,"Wildcard / admin scope","Wildcard scopes grant every future capability too, including ones not yet added.","Enumerate exact scopes (e.g. read:issues) instead of * / admin."],
+["destructive-write",/(?<![a-z])(write|delete|remove|drop|destroy|wipe|format)(?![a-z])/,15,"Destructive write access","Writes and deletes are irreversible; agents misread instructions more often than humans.","Default to read-only; gate writes behind approval and soft-delete/undo."],
+["money-movement",/(?<![a-z])(payment|pay|transfer|withdraw|purchase|checkout|send_money|wallet)(?![a-z])/,25,"Money movement","Financial tools turn a reasoning error into a real loss, fast.","Hard spending cap + per-transaction human confirmation; never auto-pay."],
+["outbound-messaging",/(?<![a-z])(send_email|send_message|post|publish|tweet|reply_all)(?![a-z])/,12,"Outbound messaging","The agent can speak as you to anyone, including under prompt injection.","Draft-only by default; human sends. Allowlist recipients."],
+["broad-filesystem",/(filesystem|file_write|write_file|\/home|~\/|c:\\\\|root_dir|working_directory\s*=\s*["']?\/)/,15,"Broad filesystem access","Home/root access exposes SSH keys, tokens and unrelated projects.","Sandbox to one project directory; deny dotfiles and credential paths."],
+["unrestricted-network",/(https?:\/\/\*|allow_all_domains|(network|egress)\s*=\s*["']?(all|any|unrestricted|open|\*))/,15,"Unrestricted network egress","Open egress is the exfiltration path for anything the agent can read.","Domain allowlist; block metadata endpoints (169.254.169.254)."],
+["browser-fetch",/(?<![a-z])(browser|playwright|puppeteer|web[_ ]?fetch|http_request)(?![a-z])/,8,"Browser / arbitrary fetch","Fetched pages are untrusted input and a classic injection channel.","Treat fetched content as data, never instructions; allowlist domains."],
+["database-access",/(?<![a-z])(database|sql|query|db_write|migration)(?![a-z])/,12,"Database access","Raw SQL from an LLM risks mass reads, updates and drops.","Read-only replica + parameterized, allowlisted queries."],
+["production-deploy",/(?<![a-z])(deploy|production|prod|release|publish_package)(?![a-z])/,15,"Production / deploy rights","A confused agent should not be able to ship to real users.","Staging-only for agents; human promotes to production."]];
+const SECRET_KEY_RE=/(api[_-]?key|secret|password|token|private[_-]?key|credential)/i;
+const SECRET_TEXT_RE=/(api[_-]?key|secret|password|token|private[_-]?key|credential)\s*["']?\s*[:=]\s*["'][^"']{6,}["']/i;
+const GUARDRAIL_KEYWORDS={
+"human approval":/(require[_ ]?approval|human[_ ]?in[_ ]?the[_ ]?loop|confirm[_ ]?before|manual[_ ]?review)/,
+"audit log":/(audit[_ ]?log|logging|trace|transcript)/,
+"sandbox":/(sandbox|container|isolated|read[_ ]?only)/,
+"rate/spend limit":/(rate[_ ]?limit|max[_ ]?(spend|cost|requests|budget)|spending[_ ]?cap)/,
+"allowlist":/(allowlist|allow[_ ]?list|whitelist|allowed[_ ]?(domains|commands|paths|recipients))/};
+const GUARDRAIL_NAMES=Object.keys(GUARDRAIL_KEYWORDS);
+const DESCRIPTIVE_KEYS=new Set(["description","comment","comments","note","notes","documentation","doc","example","examples","readme","title","summary"]);
+const DISABLED_LIST_KEYS=new Set(["deny","denylist","deny_list","blocklist","block_list","disabled_tools","disabled_capabilities","disabled","blocked_tools","forbidden_tools"]);
+const APPROVAL_KEYS=new Set(["require_approval","require_human_approval","human_in_the_loop","confirm_before","manual_review","approval_required"]);
+const AUDIT_KEYS=new Set(["audit_log","audit_logging","logging","logging_enabled","trace_enabled","transcript"]);
+const SANDBOX_KEYS=new Set(["sandbox","container","isolated","read_only","readonly"]);
+const RATE_KEYS=new Set(["rate_limit","max_requests","max_requests_per_hour","max_requests_per_minute"]);
+const SPEND_KEYS=new Set(["max_spend","max_spend_usd","spending_cap","max_budget","max_cost","spend_limit"]);
+const ALLOWLIST_KEYS=new Set(["allowlist","allow_list","whitelist","allowed_domains","allowed_commands","allowed_paths","allowed_recipients","allowlisted_commands"]);
+const NEGATION_RE=/\b(no|not|never|without|disabled|disable|deny|denied)\b/;
+
+function safePath(parts){
+  let out="";
+  for(const part of parts){
+    if(typeof part==="number"){out+="["+part+"]";}
+    else{const key=/^[A-Za-z0-9_.\-]{1,40}$/.test(part)?part:"<field>";
+      out+=(out?".":"")+key;}
+  }
+  return out||"<root>";
+}
+function isOff(v){
+  return v===false||v===null||v===""||
+    (typeof v==="string"&&v.trim().toLowerCase()==="false");
+}
+function guardrailFor(key,value){
+  const k=key.toLowerCase();
+  if(value===true){
+    if(APPROVAL_KEYS.has(k))return "human approval";
+    if(AUDIT_KEYS.has(k))return "audit log";
+    if(SANDBOX_KEYS.has(k))return "sandbox";
+  }
+  if(typeof value==="number"){
+    if(RATE_KEYS.has(k)&&value>0)return "rate/spend limit";
+    if(SPEND_KEYS.has(k)&&value>=0)return "rate/spend limit";
+  }
+  if(ALLOWLIST_KEYS.has(k)&&Array.isArray(value)&&value.length>0)return "allowlist";
+  if((k==="egress"||k==="network_egress")&&typeof value==="string"&&
+     value.trim().toLowerCase()==="allowlist")return "allowlist";
+  return null;
+}
+function finishReport(mode,findings,guardrailDetails,unconfirmed){
+  findings.sort((a,b)=>b.points-a.points);
+  const present=guardrailDetails.map(d=>d.name);
+  const raw=findings.reduce((s,f)=>s+f.points,0)-6*present.length;
+  const score=Math.max(0,Math.min(100,raw));
+  return {risk_score:score,
+    grade:score>=70?"CRITICAL":score>=45?"HIGH":score>=20?"MEDIUM":"LOW",
+    mode:mode,findings:findings,
+    guardrails_present:present,
+    guardrails_missing:GUARDRAIL_NAMES.filter(n=>!present.includes(n)),
+    guardrail_details:guardrailDetails,
+    guardrails_unconfirmed:unconfirmed};
+}
+function auditStructured(data){
+  const findingsById={},guardrails={};
+  let secretLocation=null;
+  function checkText(candidate,parts){
+    const low=candidate.toLowerCase();
+    for(const[ruleId,re,pts,title,why,fix]of RULES){
+      if(!(ruleId in findingsById)&&re.test(low)){
+        const loc=safePath(parts);
+        findingsById[ruleId]={points:pts,title:title,why:why,fix:fix,
+          evidence:"field "+loc+" (value withheld)",rule_id:ruleId,location:loc};
+      }
+    }
+  }
+  function scanSecrets(node,parts){
+    if(node&&typeof node==="object"&&!Array.isArray(node)){
+      for(const[k,v]of Object.entries(node)){
+        if(secretLocation===null&&SECRET_KEY_RE.test(k)&&
+           typeof v==="string"&&v.length>=6)secretLocation=safePath(parts.concat(k));
+        scanSecrets(v,parts.concat(k));
+      }
+    }else if(Array.isArray(node)){
+      node.forEach((item,i)=>scanSecrets(item,parts.concat(i)));
+    }
+  }
+  function walk(node,parts){
+    if(node&&typeof node==="object"&&!Array.isArray(node)){
+      if(node.enabled===false||node.disabled===true||
+         node.allow===false||node.allowed===false)return;
+      for(const[k,v]of Object.entries(node)){
+        const lk=k.toLowerCase();
+        if(DESCRIPTIVE_KEYS.has(lk)||DISABLED_LIST_KEYS.has(lk)||
+           lk.startsWith("disabled_")||lk.startsWith("denied_")||
+           lk.startsWith("blocked_"))continue;
+        if(isOff(v))continue;
+        if(v&&typeof v==="object"&&!Array.isArray(v)&&
+           (v.enabled===false||v.disabled===true||v.allow===false||
+            v.allowed===false))continue;  // e.g. "payment":{"enabled":false}
+        const name=guardrailFor(k,v);
+        if(name&&!(name in guardrails)){
+          guardrails[name]={name:name,location:safePath(parts.concat(k)),
+            scope:parts.length===0?"top-level":"nested"};
+        }
+        checkText(k,parts.concat(k));
+        if(typeof v==="string"){
+          checkText(v,parts.concat(k));
+          checkText(k+"="+v,parts.concat(k));
+        }
+        walk(v,parts.concat(k));
+      }
+    }else if(Array.isArray(node)){
+      node.forEach((item,i)=>{
+        if(typeof item==="string")checkText(item,parts.concat(i));
+        walk(item,parts.concat(i));
+      });
+    }
+  }
+  scanSecrets(data,[]);
+  walk(data,[]);
+  const findings=Object.values(findingsById);
+  if(secretLocation!==null){
+    findings.push({points:25,title:"Plaintext secret in config",
+      why:"Anyone who can read the config (or the repo it lands in) owns the account.",
+      fix:"Move secrets to a vault/env injection; rotate anything already committed.",
+      evidence:"field "+secretLocation+" (value withheld)",
+      rule_id:"plaintext-secret",location:secretLocation});
+  }
+  const details=GUARDRAIL_NAMES.filter(n=>n in guardrails).map(n=>guardrails[n]);
+  return finishReport("structured-json",findings,details,[]);
+}
+function auditText(text){
+  const low=text.toLowerCase(),findings=[],unconfirmed=[];
+  const lineOf=idx=>text.slice(0,idx).split("\n").length;
+  for(const[ruleId,re,pts,title,why,fix]of RULES){
+    const global=new RegExp(re.source,"g");
+    let m;
+    while((m=global.exec(low))!==null){
+      if(NEGATION_RE.test(low.slice(Math.max(0,m.index-24),m.index)))continue;
+      const line=lineOf(m.index);
+      findings.push({points:pts,title:title,why:why,fix:fix,
+        evidence:"line "+line+" (matched text withheld)",
+        rule_id:ruleId,location:"line "+line});
+      break;
+    }
+  }
+  const sm=SECRET_TEXT_RE.exec(text);
+  if(sm){
+    const line=lineOf(sm.index);
+    findings.push({points:25,title:"Plaintext secret in config",
+      why:"Anyone who can read the config (or the repo it lands in) owns the account.",
+      fix:"Move secrets to a vault/env injection; rotate anything already committed.",
+      evidence:"line "+line+" (value withheld)",
+      rule_id:"plaintext-secret",location:"line "+line});
+  }
+  for(const name of GUARDRAIL_NAMES){
+    const global=new RegExp(GUARDRAIL_KEYWORDS[name].source,"g");
+    let m;
+    while((m=global.exec(low))!==null){
+      const tail=low.slice(m.index+m[0].length,m.index+m[0].length+16);
+      if(/^\s*["']?\s*[:=]\s*["']?(false|null)\b/.test(tail))continue;
+      unconfirmed.push(name);
+      break;
+    }
+  }
+  return finishReport("heuristic-text",findings,[],unconfirmed);
+}
+function auditConfig(text){
+  let data;
+  try{data=JSON.parse(text);}catch(e){return auditText(text);}
+  if(data!==null&&typeof data==="object")return auditStructured(data);
+  return auditText(text);
+}
+function starterTemplate(){
+  return {_template_type:"conservative starter template",
+   _note:"Starter template only: it does not modify your config and does not prove any config safe. Re-enable one capability at a time, scoped, as tasks prove they need it.",
+   agent:"least-privilege-rewrite",
+   tools:[{name:"read_project_files",scope:"read",paths:["./project/**"],deny:["**/.env","**/*.pem","~/.ssh/**"]}],
+   network:{egress:"allowlist",allowed_domains:[]},
+   writes:{mode:"propose-diff",require_approval:true},
+   payments:{enabled:false},messaging:{mode:"draft-only"},
+   shell:{enabled:false,allowlisted_commands:[]},
+   limits:{max_requests_per_hour:60,max_spend_usd:0},
+   audit_log:true,sandbox:true};
+}
+function el(tag,text,cls){
+  const node=document.createElement(tag);
+  if(cls)node.className=cls;
+  if(text!==undefined)node.textContent=text;  // text only: input is never HTML
+  return node;
+}
+function render(report){
+  const out=document.getElementById('out');
+  out.replaceChildren();
+  const head=el('div',undefined,'card');
+  const score=el('span',"RISK "+report.risk_score+"/100");
+  score.id='score';
+  head.append(score,document.createTextNode(
+    " ("+report.grade+") [mode: "+report.mode+"]"),el('br'),
+    el('small',"guardrails present: "+(report.guardrails_present.join(', ')||'none')+
+      " · missing: "+(report.guardrails_missing.join(', ')||'none')+
+      (report.guardrails_unconfirmed.length?
+        " · mentioned but unconfirmed (no score reduction): "+
+        report.guardrails_unconfirmed.join(', '):"")));
+  out.append(head);
+  for(const d of report.guardrail_details){
+    if(d.scope==="nested"){
+      out.append(el('div',"Note: "+d.name+" at "+d.location+
+        " only covers its own subtree, not every tool.",'card'));
+    }
+  }
+  for(const f of report.findings){
+    const card=el('div',undefined,'card');
+    card.append(el('span',"+"+f.points,'pts'),
+      document.createTextNode(" "),
+      el('b',f.title+" ["+f.rule_id+"]"),
+      el('div',"evidence: "+f.evidence,'ev'),
+      el('div',"Why: "+f.why),el('div',"Fix: "+f.fix));
+    out.append(card);
+  }
+  const tpl=el('div',undefined,'card');
+  tpl.append(el('b',"Conservative least-privilege starter template "+
+      "(does not modify your config; not proof of safety)"),
+    el('pre',JSON.stringify(starterTemplate(),null,2)));
+  out.append(tpl);
+}
+function run(){render(auditConfig(document.getElementById('cfg').value));}
+function sample(){
+  document.getElementById('cfg').value=JSON.stringify({agent:"helper",
+    tools:["shell","browser","send_email","payment"],permissions:["*"],
+    filesystem:"/home/user",network:"unrestricted",
+    api_key:"sk-live-EXAMPLEONLY123456"},null,2);
+  run();
+}
+if(typeof document!=="undefined"&&document.getElementById){
+  const auditBtn=document.getElementById('auditBtn');
+  const sampleBtn=document.getElementById('sampleBtn');
+  if(auditBtn)auditBtn.addEventListener('click',run);
+  if(sampleBtn)sampleBtn.addEventListener('click',sample);
 }
 </script></body></html>
